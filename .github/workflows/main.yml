@@ -1,0 +1,366 @@
+name: 🎮 Vice Town – GTA Style
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)/Contents/Developer"
+
+      - name: Install Tools
+        run: |
+          brew install xcodegen
+          gem install xcpretty --no-document 2>/dev/null || true
+
+      - name: Create Project
+        run: |
+          mkdir -p ViceTown/Sources ViceTown/Resources/Assets.xcassets/AppIcon.appiconset
+
+      # === Joystick + HUD (from Dead Town) ===
+      - name: JoystickView.swift
+        run: cat > ViceTown/Sources/JoystickView.swift << 'ENDOFFILE'
+          import UIKit
+          class JoystickView: UIView {
+              private let ring = UIView(), knob = UIView()
+              let radius: CGFloat
+              var velocity: SIMD2<Float> = .zero
+              var trackingTouch: UITouch?
+              init(radius: CGFloat) { self.radius = radius; super.init(frame: CGRect(x:0,y:0,width:radius*2,height:radius*2))
+                  isUserInteractionEnabled = false; alpha = 0.85
+                  ring.frame = bounds; ring.layer.cornerRadius = radius
+                  ring.backgroundColor = UIColor(white:1,alpha:0.12); ring.layer.borderWidth = 2
+                  addSubview(ring)
+                  let kR = radius*0.4; knob.frame = CGRect(x:radius-kR,y:radius-kR,width:kR*2,height:kR*2)
+                  knob.layer.cornerRadius = kR; knob.backgroundColor = UIColor(white:1,alpha:0.4)
+                  addSubview(knob)
+              }
+              required init?(coder: NSCoder) { fatalError() }
+              func move(_ touch: UITouch, in parent: UIView) {
+                  let pt = touch.location(in:parent)
+                  let dx = Float(pt.x - frame.midX), dy = Float(pt.y - frame.midY)
+                  let dist = sqrt(dx*dx + dy*dy), maxD = Float(radius)
+                  let f = dist <= maxD ? 1.0 : maxD/dist
+                  knob.center = CGPoint(x:frame.midX + CGFloat(dx*f), y:frame.midY + CGFloat(dy*f))
+                  velocity = SIMD2(dx*f/maxD, dy*f/maxD)
+              }
+              func reset() { knob.center = CGPoint(x:radius,y:radius); velocity = .zero; trackingTouch = nil }
+          }
+          ENDOFFILE
+
+      # === Main Game ===
+      - name: GameViewController.swift
+        run: |
+          cat > ViceTown/Sources/GameViewController.swift << 'ENDOFFILE'
+          import UIKit
+          import SceneKit
+
+          class GameViewController: UIViewController, SCNSceneRendererDelegate, SCNPhysicsContactDelegate {
+              private var scnView: SCNView!
+              private var scene: SCNScene!
+              private var player: SCNNode!
+              private var cameraNode: SCNNode!
+              private var currentCar: SCNNode?
+              private var inCar = false
+              private var moveJS, aimJS: JoystickView!
+              private var hud: HUDOverlay!
+              private var wantedLevel = 0
+              private var score = 0
+              private var bullets: [SCNNode] = []
+              private var peds: [SCNNode] = []
+              private var police: [SCNNode] = []
+              private var lastShot: TimeInterval = 0
+              private var yaw: Float = 0
+
+              override func viewDidLoad() {
+                  super.viewDidLoad()
+                  setupScene()
+                  buildCity()
+                  spawnPlayer()
+                  setupCamera()
+                  setupHUD()
+                  setupJoysticks()
+                  scnView.isPlaying = true
+              }
+
+              private func setupScene() {
+                  scnView = SCNView(frame: view.bounds)
+                  scnView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                  scnView.antialiasingMode = .multisampling4X
+                  scnView.preferredFramesPerSecond = 60
+                  view.addSubview(scnView)
+                  scene = SCNScene()
+                  scene.physicsWorld.gravity = SCNVector3(0, -12, 0)
+                  scene.physicsWorld.contactDelegate = self
+                  scnView.scene = scene
+                  scnView.delegate = self
+              }
+
+              private func buildCity() {
+                  // Ground
+                  let floor = SCNFloor()
+                  floor.materials = [SCNMaterial.diffuse(UIColor(red:0.15, green:0.15, blue:0.18, alpha:1))]
+                  let fNode = SCNNode(geometry: floor)
+                  fNode.physicsBody = SCNPhysicsBody(type: .static, shape: nil)
+                  scene.rootNode.addChildNode(fNode)
+
+                  // Roads & Buildings (simplified but dense)
+                  for x in stride(from: -80, through: 80, by: 25) {
+                      for z in stride(from: -80, through: 80, by: 25) {
+                          if abs(x) % 50 == 0 || abs(z) % 50 == 0 { continue }
+                          let building = SCNBox(width: 18, height: Float.random(in: 12...45), length: 18, chamferRadius: 1)
+                          building.materials = [SCNMaterial.diffuse(UIColor(red:0.35, green:0.32, blue:0.45, alpha:1))]
+                          let node = SCNNode(geometry: building)
+                          node.position = SCNVector3(x, building.height/2, z)
+                          node.physicsBody = SCNPhysicsBody(type: .static, shape: nil)
+                          scene.rootNode.addChildNode(node)
+                      }
+                  }
+
+                  // Spawn initial cars and peds
+                  for _ in 0..<8 { spawnRandomCar(isPolice: false) }
+                  for _ in 0..<12 { spawnPed() }
+              }
+
+              private func spawnPlayer() {
+                  player = SCNNode(geometry: SCNBox(width: 0.9, height: 1.9, length: 0.7, chamferRadius: 0.2))
+                  player.geometry?.materials = [SCNMaterial.diffuse(.orange)]
+                  player.position = SCNVector3(0, 2, 0)
+                  player.physicsBody = SCNPhysicsBody(type: .dynamic, shape: nil)
+                  scene.rootNode.addChildNode(player)
+              }
+
+              private func setupCamera() {
+                  cameraNode = SCNNode()
+                  let cam = SCNCamera(); cam.fieldOfView = 68
+                  cameraNode.camera = cam
+                  scene.rootNode.addChildNode(cameraNode)
+                  scnView.pointOfView = cameraNode
+              }
+
+              private func setupHUD() {
+                  hud = HUDOverlay(frame: view.bounds)
+                  view.addSubview(hud)
+                  hud.shootBtn.addTarget(self, action: #selector(shoot), for: .touchDown)
+              }
+
+              private func setupJoysticks() {
+                  let r = view.bounds.height * 0.13
+                  moveJS = JoystickView(radius: r)
+                  moveJS.center = CGPoint(x: r+40, y: view.bounds.height - r - 40)
+                  view.addSubview(moveJS)
+
+                  aimJS = JoystickView(radius: r)
+                  aimJS.center = CGPoint(x: view.bounds.width - r - 40, y: view.bounds.height - r - 40)
+                  view.addSubview(aimJS)
+              }
+
+              func renderer(_ renderer: SCNSceneRenderer, updateAtTime time: TimeInterval) {
+                  let dt: Float = 1/60.0
+
+                  let moveVel = moveJS.velocity
+                  if inCar, let car = currentCar {
+                      yaw += aimJS.velocity.x * 1.8 * dt
+                      let forward = SIMD3<Float>(sin(yaw), 0, cos(yaw))
+                      car.position += SCNVector3(forward * moveVel.y * 38 * dt)
+                      car.eulerAngles.y = yaw
+                      cameraNode.position = car.position + SCNVector3(0, 9, 22)
+                      cameraNode.look(at: car.position + SCNVector3(0, 3, 0))
+                  } else {
+                      let dir = SIMD3<Float>(moveVel.x, 0, moveVel.y)
+                      player.position += SCNVector3(dir * 9 * dt)
+                      cameraNode.position = player.position + SCNVector3(0, 8, 18)
+                      cameraNode.look(at: player.position + SCNVector3(0, 2, 0))
+                  }
+
+                  updatePeds(dt)
+                  updatePolice(dt)
+                  cleanBullets()
+                  hud.update(wanted: wantedLevel, score: score)
+              }
+
+              @objc private func shoot() {
+                  guard let car = currentCar ?? player, Date().timeIntervalSinceReferenceDate - lastShot > 0.18 else { return }
+                  lastShot = Date().timeIntervalSinceReferenceDate
+
+                  let dir = SCNVector3(sin(yaw), 0.1, cos(yaw))
+                  let bullet = SCNNode(geometry: SCNSphere(radius: 0.08))
+                  bullet.geometry?.materials = [SCNMaterial.diffuse(.yellow)]
+                  bullet.position = (car.presentation.worldPosition) + dir * 2
+                  let body = SCNPhysicsBody(type: .dynamic, shape: nil)
+                  body.velocity = SCNVector3(dir * 120)
+                  body.isAffectedByGravity = false
+                  bullet.physicsBody = body
+                  scene.rootNode.addChildNode(bullet)
+                  bullets.append(bullet)
+
+                  bullet.runAction(SCNAction.sequence([SCNAction.wait(duration: 2.5), SCNAction.removeFromParentNode()]))
+              }
+
+              private func spawnRandomCar(isPolice: Bool) {
+                  let car = SCNNode()
+                  let bodyGeo = SCNBox(width: 2.4, height: 1.5, length: 5.2, chamferRadius: 0.4)
+                  bodyGeo.materials = [SCNMaterial.diffuse(isPolice ? .blue : .red)]
+                  car.geometry = bodyGeo
+                  car.position = SCNVector3(Float.random(in: -60...60), 2, Float.random(in: -60...60))
+                  car.eulerAngles.y = Float.random(in: 0...Float.pi*2)
+                  scene.rootNode.addChildNode(car)
+                  if isPolice { police.append(car) }
+              }
+
+              private func spawnPed() {
+                  let ped = SCNNode(geometry: SCNBox(width: 0.8, height: 1.8, length: 0.7, chamferRadius: 0.2))
+                  ped.geometry?.materials = [SCNMaterial.diffuse(UIColor(red:0.9, green:0.6, blue:0.4, alpha:1))]
+                  ped.position = SCNVector3(Float.random(in: -50...50), 2, Float.random(in: -50...50))
+                  scene.rootNode.addChildNode(ped)
+                  peds.append(ped)
+              }
+
+              private func updatePeds(_ dt: Float) {
+                  for ped in peds where ped.parent != nil {
+                      ped.position.x += Float.random(in: -1.2...1.2) * dt
+                      ped.position.z += Float.random(in: -1.2...1.2) * dt
+                  }
+              }
+
+              private func updatePolice(_ dt: Float) {
+                  guard wantedLevel > 0 else { return }
+                  for p in police where p.parent != nil {
+                      let dir = player.presentation.worldPosition - p.presentation.worldPosition
+                      let dist = dir.length()
+                      if dist > 2 {
+                          p.position += (dir.normalized() * 22 * dt)
+                      }
+                      if dist < 6 { wantedLevel = min(5, wantedLevel + 1) }
+                  }
+              }
+
+              func physicsWorld(_ world: SCNPhysicsWorld, didBegin contact: SCNPhysicsContact) {
+                  // Bullet hit ped → increase wanted
+                  if contact.nodeA.geometry is SCNSphere || contact.nodeB.geometry is SCNSphere {
+                      wantedLevel = min(5, wantedLevel + 1)
+                      score += 100
+                      if wantedLevel >= 3 && police.count < 6 { spawnRandomCar(isPolice: true) }
+                  }
+              }
+
+              private func cleanBullets() { bullets.removeAll { $0.parent == nil } }
+
+              override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+                  for t in touches {
+                      let pt = t.location(in: view)
+                      if moveJS.frame.contains(pt) { moveJS.trackingTouch = t }
+                      if aimJS.frame.contains(pt) { aimJS.trackingTouch = t }
+                  }
+              }
+
+              override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+                  for t in touches {
+                      if t == moveJS.trackingTouch { moveJS.move(t, in: view) }
+                      if t == aimJS.trackingTouch { aimJS.move(t, in: view) }
+                  }
+              }
+
+              override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+                  for t in touches {
+                      if t == moveJS.trackingTouch { moveJS.reset() }
+                      if t == aimJS.trackingTouch { aimJS.reset() }
+                  }
+              }
+          }
+
+          extension SCNMaterial { static func diffuse(_ c: UIColor) -> SCNMaterial { let m = SCNMaterial(); m.diffuse.contents = c; return m } }
+          extension SCNVector3 { func length() -> Float { sqrt(x*x + y*y + z*z) }; func normalized() -> SCNVector3 { let l = length(); return SCNVector3(x/l, y/l, z/l) } }
+          ENDOFFILE
+
+      # === HUD (simplified) ===
+      - name: HUDOverlay.swift
+        run: |
+          cat > ViceTown/Sources/HUDOverlay.swift << 'ENDOFFILE'
+          import UIKit
+          class HUDOverlay: UIView {
+              private let wantedLbl = UILabel()
+              private let scoreLbl = UILabel()
+              let shootBtn = UIButton()
+
+              override init(frame: CGRect) {
+                  super.init(frame: frame)
+                  wantedLbl.frame = CGRect(x:20, y:30, width:200, height:40)
+                  wantedLbl.textColor = .red; wantedLbl.font = UIFont.boldSystemFont(ofSize: 28)
+                  addSubview(wantedLbl)
+
+                  scoreLbl.frame = CGRect(x: view.bounds.width-220, y:30, width:200, height:40)
+                  scoreLbl.textColor = .yellow; scoreLbl.font = UIFont.boldSystemFont(ofSize: 22)
+                  scoreLbl.textAlignment = .right
+                  addSubview(scoreLbl)
+
+                  shootBtn.frame = CGRect(x: bounds.width-110, y: bounds.height-110, width: 90, height: 90)
+                  shootBtn.backgroundColor = UIColor.red.withAlphaComponent(0.7)
+                  shootBtn.layer.cornerRadius = 45
+                  shootBtn.setTitle("🔫", for: .normal)
+                  shootBtn.titleLabel?.font = UIFont.systemFont(ofSize: 42)
+                  addSubview(shootBtn)
+              }
+              required init?(coder: NSCoder) { fatalError() }
+
+              func update(wanted: Int, score: Int) {
+                  wantedLbl.text = "⭐\(wanted)"
+                  scoreLbl.text = "$\(score)"
+              }
+          }
+          ENDOFFILE
+
+      # === Project Config ===
+      - name: Project Config
+        run: |
+          cat > ViceTown/project.yml << 'YAML_EOF'
+          name: ViceTown
+          options:
+            bundleIdPrefix: com.vicetown
+            deploymentTarget: { iOS: "16.0" }
+          targets:
+            ViceTown:
+              type: application
+              platform: iOS
+              sources: Sources
+              resources: Resources
+              settings:
+                base:
+                  PRODUCT_NAME: ViceTown
+                  INFOPLIST_FILE: Resources/Info.plist
+          YAML_EOF
+
+          mkdir -p ViceTown/Resources
+          cat > ViceTown/Resources/Info.plist << 'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDisplayName</key><string>Vice Town</string>
+              <key>UISupportedInterfaceOrientations</key>
+              <array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+              <key>UIRequiresFullScreen</key><true/>
+          </dict>
+          </plist>
+          PLIST
+
+      - name: Build & Package
+        run: |
+          cd ViceTown
+          xcodegen generate
+          xcodebuild -project ViceTown.xcodeproj -scheme ViceTown -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO clean build | xcpretty
+          mkdir -p Payload && cp -r build/Release-iphoneos/ViceTown.app Payload/
+          zip -r ViceTown.ipa Payload
+        working-directory: .
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ViceTown-GTA
+          path: ViceTown/ViceTown.ipa
